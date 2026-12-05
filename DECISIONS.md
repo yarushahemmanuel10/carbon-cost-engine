@@ -266,3 +266,51 @@ Design choices for this repository, each with the options considered and the rea
 
 - **Decision:** CI builds and runs the image on the runner only. There is no registry login and no push, and the workflow's token stays read-only (entry 2).
 - **Reason:** publishing images is outside the scope of this pipeline (no deployment). A publish step would need write permissions and registry credentials, which would be a separate decision.
+
+### 38. Dependabot version updates: three ecosystems, weekly
+
+- **Decision:** `.github/dependabot.yml` checks three ecosystems every Monday at 05:47 UK time (`timezone: "Europe/London"`):
+  - `pip`, directory `/`: `requirements.txt` and `requirements-audit.txt` (gunicorn, ruff, pip-audit and zizmor are exact pins);
+  - `github-actions`: the actions in `.github/workflows/`, which are pinned by commit SHA with the release tag as a comment (entry 3). Dependabot updates the SHA and the comment together;
+  - `docker`: the base image in the `Dockerfile` (entry 41).
+- **Reason:** pinning everything (entries 3, 11, 19, 24, 30) makes builds repeatable, but pins go stale and stop receiving fixes. Dependabot turns each update into a pull request that runs the full CI pipeline before anyone merges it, so updates are reviewed rather than silent.
+- **Timing:** weekly matches the scheduled CI run (entry 22). 05:47 UK time is before the 06:17 UTC CI run in both winter (UTC) and summer (UTC+1), so new pull requests are already open when the weekly audit runs. The minute avoids the top of the hour, as in entry 22.
+- **To confirm after merging:** Dependabot only reads this file from the default branch, so nothing happens until Step 7's merge. It is expected to find `requirements-audit.txt` as well as `requirements.txt`; its first run (Insights → Dependency graph → Dependabot) will show which files it read.
+- **Validated before committing:** the file passed check-jsonschema 0.40.0 against its bundled Dependabot schema (from the SchemaStore project, not published by GitHub); a deliberately misspelt key was rejected. zizmor 1.33.1 audited it with no findings, including the `pedantic` persona.
+
+### 39. Cooldown of 7 days for version updates
+
+- **Decision:** `cooldown: default-days: 7` on every ecosystem: Dependabot waits until a release is 7 days old before proposing it.
+- **Reason:** in several supply-chain attacks a malicious version of a real package was published and then found and removed within days. A cooldown means a version is only proposed after that window, when it is more likely that a bad release has been noticed. 7 days is a common choice and the threshold some security checkers use.
+- **What GitHub's documentation says (checked 5 December 2026):** cooldown is "only available for *version* updates, not *security* updates", so a fix for a known vulnerability is not delayed. Values must be between 1 and 90 days. If `default-days` is not set, Dependabot now applies a default of 3 days; setting it makes the value explicit.
+- **Trade-off:** routine updates arrive at least a week late. Security updates are unaffected (above), and the weekly pip-audit run (entry 22) still reports new vulnerabilities in the meantime.
+
+### 40. pip: `versioning-strategy: increase-if-necessary`
+
+- **Decision:** for pip, Dependabot leaves a requirement unchanged if it already allows the new release, and only changes it when it does not.
+- **Effect:** exact pins (`==`: gunicorn, ruff, pip-audit, zizmor) get a pull request for every new release that passes the cooldown. Minimum versions (`>=`: openpyxl, Flask, pytest) normally get none, because a new release already satisfies them; CI installs the newest each run anyway (entry 7), and the weekly scheduled run tests them.
+- **Options considered:** `auto` (GitHub's documentation says that for an application it raises the minimum version on each release), `increase`, `widen`, and `increase-if-necessary`.
+- **Reason:** with `auto` or `increase`, every Flask or openpyxl release would open a pull request that only raises a `>=` number, without changing what is installed. That is noise, and noise trains people to merge without reading. The exact pins are the ones where an update changes behaviour, so they are the ones that get pull requests.
+
+### 41. Docker: ignore new Python minor and major versions
+
+- **Decision:** the `docker` entry ignores `version-update:semver-minor` and `version-update:semver-major` for the `python` image.
+- **Reason:** with the image pinned by tag only (`python:3.14-slim`, entry 32), Dependabot's only possible update is a newer tag such as `3.15-slim`. That changes the Python version the app runs on, which affects the CI matrix, `requires-python` and the audit (entries 17 and 18), so it is a project decision, not a routine bump.
+- **Effect today:** this entry proposes nothing until the base image is pinned by digest. Once it is (`python:3.14-slim@sha256:...`), Dependabot can propose new digests for the same tag, which is how Debian and Python patch fixes would reach the image (the trade-off in entry 32).
+
+### 42. Grouping and pull request limits
+
+- **Decision:** in each of the pip and Actions ecosystems, minor and patch version updates are grouped into one pull request (`applies-to: version-updates`, `update-types: minor, patch`); major updates are not grouped, so each gets its own pull request. `open-pull-requests-limit` is set explicitly: pip 5, github-actions 3, docker 2.
+- **Reason for grouping:** one weekly pull request per ecosystem is easier to review than one per package, and a major update, which is the kind most likely to break something, is never hidden inside a bundle.
+- **Reason for the limits:** GitHub's default is 5 open version-update pull requests per ecosystem. The numbers are set explicitly, and scaled to how many pinned items each ecosystem has: pip has four exact pins plus the minimum-version packages; Actions has two actions (checkout and setup-python); Docker has one image. When a limit is reached, Dependabot waits until pull requests are merged or closed. According to GitHub's documentation the limit covers version updates only; security updates have a separate, fixed limit of 10.
+
+### 43. Workflows on Dependabot pull requests get a read-only token and no secrets
+
+- **What GitHub's documentation says (checked 5 December 2026):** workflow runs triggered by Dependabot on `pull_request` and `push` events "receive a read-only `GITHUB_TOKEN` and do not have access to any secrets that are normally available"; "the only secrets available to the workflow are Dependabot secrets". A manual re-run "will run with the same privileges as before", whoever starts it.
+- **Effect on this pipeline:** none. Every job already uses a read-only token (entry 2) and no stored secrets: zizmor's `GH_TOKEN` is the job's own `GITHUB_TOKEN`, which is still issued (read-only). So Dependabot pull requests run every check, exactly as other pushes do.
+- **Rule:** never switch a workflow to the `pull_request_target` trigger, or add secrets as Dependabot secrets, to give Dependabot pull requests more access. `pull_request_target` runs with the base repository's permissions, which is a well-known way for untrusted pull-request code to gain write access, and zizmor flags it.
+
+### 44. What Dependabot does not update, and repository settings
+
+- **Updated by hand:** the gitleaks version and SHA-256 in `ci.yml` (entry 24), because Dependabot does not track downloaded binaries; the Python versions in the CI matrix and `requires-python` (entries 17 and 41); the runner image `ubuntu-24.04` (entry 9); and the base image digest, once pinned (entry 32), is the only Docker item Dependabot will maintain.
+- **Repository settings, managed by the owner:** this file controls version updates only. Dependabot **alerts** (notices about known-vulnerable dependencies) and Dependabot **security updates** (automatic pull requests that fix them) are separate settings. The owner plans to turn both on in this repository's settings after the merge. Security updates are not delayed by the cooldown (entry 39) and have their own limit (entry 42).

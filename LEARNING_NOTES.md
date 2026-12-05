@@ -418,3 +418,76 @@ exports/
 **/*.egg-info/
 ```
 Later lines win, so these exclude again anything matching them, even inside an allowed folder; `**/` means "in any folder". They cover the licensed ICE data and anything built from it, databases, spreadsheets, `.env` files (which often hold secrets), and Python build leftovers. These mostly repeat what default deny already does, on purpose: if someone later allows a whole folder, these still apply. This matters most on a developer's own computer, where the licensed ICE file exists in `data/raw/`; in CI it does not. The `docker` job's file check then proves the result.
+
+## `.github/dependabot.yml`
+
+**Dependabot** is GitHub's built-in bot for keeping dependencies up to date. This file tells it what to check and how often. For each update it finds, it opens a pull request that changes the version, and the full CI pipeline runs on that pull request, so an update is tested and reviewed before anyone merges it. Pinning everything makes builds repeatable; Dependabot stops the pins going stale. It only reads this file from the default branch (`main`), so it starts after the merge.
+
+```yaml
+version: 2
+updates:
+```
+`version: 2` is the file format version (required). `updates` is a list with one entry per **package ecosystem** (type of dependency) and folder.
+
+```yaml
+  - package-ecosystem: "pip"
+    directory: "/"
+```
+Python packages, looked for in the repository root: `requirements.txt` and `requirements-audit.txt`.
+
+```yaml
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:47"
+      timezone: "Europe/London"
+```
+Check once a week, on Monday at 05:47 UK time. `timezone` uses a standard name from the time zone database, so the time follows British Summer Time automatically. This is before the weekly CI run at 06:17 UTC, all year round, so the new pull requests are already open when the audit runs.
+
+```yaml
+    cooldown:
+      default-days: 7
+```
+Only propose a release once it is at least 7 days old. Attackers sometimes publish a malicious version of a real package, and such versions are often noticed and removed within days; waiting a week avoids picking one up in that window. GitHub's documentation says cooldown applies to routine version updates only, not to security updates, so a fix for a known vulnerability is never delayed.
+
+```yaml
+    versioning-strategy: "increase-if-necessary"
+```
+Only change a requirement if the new release does not already fit it. An exact pin such as `gunicorn==27.0.1` never fits a new release, so it gets a pull request. A minimum such as `flask>=3.0` already allows every newer Flask, so it is left alone: CI already installs the newest Flask on every run. This avoids pull requests that only change a number without changing anything installed.
+
+```yaml
+    open-pull-requests-limit: 5
+```
+At most 5 open update pull requests for this ecosystem; when the limit is reached, Dependabot waits until some are merged or closed. 5 is also GitHub's default; it is written down so the choice is visible. The Actions entry uses 3 and Docker 2, because they have fewer things to update. According to GitHub's documentation, security updates have their own separate limit.
+
+```yaml
+    groups:
+      pip-minor-and-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+```
+Combine all **minor** and **patch** updates (in version `major.minor.patch`, the two smaller kinds of change) into one weekly pull request called `pip-minor-and-patch`, instead of one per package. **Major** updates are not in the group, so each gets its own pull request; a major version is the kind most likely to break something, and it should not hide inside a bundle. `applies-to: version-updates` means the group is for routine updates, not security fixes.
+
+```yaml
+  - package-ecosystem: "github-actions"
+    directory: "/"
+```
+The actions used in `.github/workflows/`. Our actions are pinned to a commit SHA with the version as a comment (`@3d3c42e... # v7.0.1`); Dependabot recognises this and updates both the SHA and the comment, so the pin stays readable. Same schedule, cooldown and grouping as pip, with a limit of 3.
+
+```yaml
+  - package-ecosystem: "docker"
+    directory: "/"
+    ...
+    ignore:
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+```
+The base image in the `Dockerfile`. `ignore` stops Dependabot proposing a new Python **minor** or **major** version, such as `python:3.15-slim`, because changing the Python version is a project decision (it affects the CI matrix and `requires-python`), not a routine update. Right now the image is pinned by tag only, so this entry has nothing to update; once it is pinned by digest (`python:3.14-slim@sha256:...`), Dependabot will propose new digests of the same `3.14-slim` tag, which is how security fixes to the base image will arrive.
+
+**Dependabot and permissions.** GitHub's documentation says workflow runs triggered by Dependabot get a read-only `GITHUB_TOKEN` and no access to the repository's normal secrets, even if someone else re-runs them. That protects the repository if a malicious package version ever ends up in a Dependabot pull request: the code runs in CI, but cannot push, change settings, or read secrets. This pipeline already works within that: every job is read-only and uses no stored secrets.
+
+**What this file does not do.** It handles routine version updates. Dependabot **alerts** (a warning when a dependency has a known vulnerability) and **security updates** (automatic fix pull requests) are separate switches in the repository's settings. Some things are updated by hand, because Dependabot cannot see them: the gitleaks version and checksum in `ci.yml`, the Python versions, and the `ubuntu-24.04` runner.
