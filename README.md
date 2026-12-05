@@ -1,5 +1,7 @@
 # Carbon-Cost Engine
 
+[![CI](https://github.com/yarushahemmanuel10/carbon-cost-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yarushahemmanuel10/carbon-cost-engine/actions/workflows/ci.yml)
+
 **Embodied carbon alongside the cost plan.** One list of quantities, laid
 out like a quantity surveyor's cost plan, gives both a cost and an embodied
 carbon figure, so design options can be compared on both before decisions
@@ -103,6 +105,87 @@ Then get the carbon data and build the database:
 The ingestion writes `data/staging/` files (the raw sheet, every accepted
 factor, every rejected row with its reason) so each decision can be checked
 by eye.
+
+### Run the checks locally
+
+The same checks CI runs (see [Continuous integration](#continuous-integration)),
+with the same pinned tool versions:
+
+```
+python -m pip install -r requirements.txt -r requirements-audit.txt
+ruff check .                              # lint
+python -m pytest                          # tests
+pip-audit -r requirements.txt --strict    # known vulnerabilities in dependencies
+zizmor --offline .                        # GitHub Actions and Dependabot configuration
+```
+
+### Run with Docker
+
+The image contains the app and its runtime dependencies only. **It contains
+no ICE data and no database**: the ICE Database may not be redistributed, so
+you must build your own database from your own licensed copy, using the steps
+above, and give it to the container. The container runs gunicorn as a
+non-root user and expects the database at `/data/carbon_cost.db`.
+
+```
+docker build --tag carbon-cost-engine .
+
+# With the database you built above (db/carbon_cost.db):
+docker run --rm --publish 127.0.0.1:8000:8000 \
+  --user "$(id -u):$(id -g)" \
+  --volume "$PWD/db:/data" carbon-cost-engine
+# then open http://127.0.0.1:8000
+```
+
+`--user` runs the container as you, so it can write to your `db/` folder
+(the app writes when you import projects or run assessments); it is still not
+root. To see the interface without any carbon data, create an empty database
+(tables and NRM1 elements only) in a Docker volume instead:
+
+```
+docker volume create carbon-data
+docker run --rm --volume carbon-data:/data carbon-cost-engine \
+  python -m carbon_cost.db /data/carbon_cost.db
+docker run --rm --publish 127.0.0.1:8000:8000 --volume carbon-data:/data carbon-cost-engine
+```
+
+`--publish 127.0.0.1:8000:8000` makes the app reachable from your own
+computer only. The image is built for local use and testing; it is not
+published to any registry.
+
+## Continuous integration
+
+Every push, every pull request, a weekly scheduled run (Mondays, 06:17 UTC)
+and a manual "Run workflow" button run [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+A pull request should only be merged when all eight jobs pass:
+
+| Job | What it checks |
+|---|---|
+| Lint (ruff) | `ruff check .` with rules E4, E7, E9 and F (syntax errors, import and statement problems, undefined names, unused imports) |
+| Tests (Python 3.11), Tests (Python 3.14) | The full pytest suite on the oldest and newest supported Python |
+| Audit dependencies (Python 3.11), (Python 3.14) | `pip-audit` against public vulnerability data for every package `requirements.txt` resolves to on that Python, including development tools |
+| Secret scan (gitleaks) | Every commit on every branch for committed secrets, with secret values masked in the log |
+| Audit workflows (zizmor) | The GitHub Actions and Dependabot configuration for known insecure patterns, including whether each pinned action commit really belongs to that action's repository |
+| Docker build and smoke test | Builds the image; fails if it contains any `.xlsx`, `.xls` or `.db` file or anything under `data/raw/`; starts it with an empty database and checks the home page answers with HTTP 200 and the app runs as a non-root user |
+
+How the pipeline itself is secured:
+
+- The workflow's token is read-only, and checkout does not keep it on disk.
+- Every action is pinned to a full commit SHA; gitleaks is downloaded and
+  checked against the SHA-256 published with its release; ruff, pip-audit,
+  zizmor and gunicorn are pinned to exact versions.
+- Jobs run on a named runner image (`ubuntu-24.04`), not `ubuntu-latest`.
+- [Dependabot](.github/dependabot.yml) proposes updates to pinned versions
+  weekly, waiting 7 days after each release before proposing it.
+
+What it does not check: vulnerabilities in the Docker base image's operating
+system packages (image scanning is deferred), vulnerabilities nobody has
+reported yet, and the correctness of the calculations beyond what the tests
+cover.
+
+Every design choice, with the options considered and the reason, is in
+[DECISIONS.md](DECISIONS.md); a line-by-line explanation of each CI file is
+in [LEARNING_NOTES.md](LEARNING_NOTES.md).
 
 ## Project layout
 

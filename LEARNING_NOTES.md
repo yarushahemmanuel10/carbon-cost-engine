@@ -17,12 +17,17 @@ on:
   pull_request:
   schedule:
     - cron: "17 6 * * 1" # every Monday at 06:17 UTC
+  workflow_dispatch:
 ```
 The **triggers**. `push` runs the workflow whenever commits are pushed to any branch. `pull_request` runs it when a pull request is opened or updated, testing the code as it would look after merging. Leaving each one empty means "no filters".
 
 `schedule` runs the workflow on a timer, with no push needed. The timer is a **cron expression**: five fields, read left to right as minute, hour, day of the month, month, and day of the week. `17 6 * * 1` means minute 17, hour 6, any day of the month, any month, Monday (Sunday is 0), so 06:17 every Monday. GitHub uses UTC, which is the same as UK time in winter and an hour behind it in summer.
 
-**Why run on a schedule?** The code may not change for weeks, but new vulnerabilities are published every day about packages it already uses. Without a schedule, a quiet repository would never be re-checked, and the green tick from the last push would stay green while being out of date. The weekly run repeats every job, so it also catches a new release of a dependency that breaks lint or the tests. The minute is 17 rather than 0 because many workflows are scheduled on the hour, and GitHub can delay those when it is busy. Two limits: scheduled runs only happen on the default branch (`main`), so this starts once the branch is merged; and GitHub pauses scheduled workflows in public repositories after 60 days with no activity in the repository.
+**Why run on a schedule?** The code may not change for weeks, but new vulnerabilities are published every day about packages it already uses. Without a schedule, a quiet repository would never be re-checked, and the green tick from the last push would stay green while being out of date. The weekly run repeats every job, so it also catches a new release of a dependency that breaks lint or the tests. The minute is 17 rather than 0 because many workflows are scheduled on the hour, and GitHub can delay those when it is busy. Two limits:
+- Scheduled runs only happen on the default branch (`main`), so this starts once the branch is merged.
+- In a public repository, GitHub **disables** scheduled workflows automatically after 60 days without repository activity (no commits, for example). The weekly audit then silently stops. It is turned back on from the workflow's page in the Actions tab ("Enable workflow"), and any new activity also keeps it alive.
+
+`workflow_dispatch` adds a **"Run workflow"** button to the workflow's page in the Actions tab, so the whole pipeline can be run by hand without pushing a commit: for example, to re-run the dependency audit as soon as a new vulnerability is announced. It takes no inputs, so there is no typed-in text that could end up inside a shell command. Only people with write access can press it, and the run gets the same read-only token as any other run.
 
 ```yaml
 permissions:
@@ -491,3 +496,14 @@ The base image in the `Dockerfile`. `ignore` stops Dependabot proposing a new Py
 **Dependabot and permissions.** GitHub's documentation says workflow runs triggered by Dependabot get a read-only `GITHUB_TOKEN` and no access to the repository's normal secrets, even if someone else re-runs them. That protects the repository if a malicious package version ever ends up in a Dependabot pull request: the code runs in CI, but cannot push, change settings, or read secrets. This pipeline already works within that: every job is read-only and uses no stored secrets.
 
 **What this file does not do.** It handles routine version updates. Dependabot **alerts** (a warning when a dependency has a known vulnerability) and **security updates** (automatic fix pull requests) are separate switches in the repository's settings. Some things are updated by hand, because Dependabot cannot see them: the gitleaks version and checksum in `ci.yml`, the Python versions, and the `ubuntu-24.04` runner.
+
+## Protecting `main` with a ruleset (a GitHub setting, not a file)
+
+A **ruleset** is a set of rules GitHub enforces on a branch. Without one, CI only *reports* a failure: someone can still merge a red pull request or push straight to `main`. The ruleset for this repository:
+
+- **Require a pull request before merging**, with **0** required approvals. Every change must go through a pull request, so CI always runs first. No approvals are required because there is one maintainer, and GitHub does not let you approve your own pull request.
+- **Require status checks to pass**, listing all eight jobs by name: `Lint (ruff)`, `Tests (Python 3.11)`, `Tests (Python 3.14)`, `Audit dependencies (Python 3.11)`, `Audit dependencies (Python 3.14)`, `Secret scan (gitleaks)`, `Audit workflows (zizmor)`, `Docker build and smoke test`. The merge button stays disabled until all of them are green.
+- **Block force pushes**, so nobody can rewrite the history of `main` (which would also break the commit references in `DECISIONS.md`).
+- Not "Require linear history", because that forbids merge commits, and this repository merges with a merge commit so the original commits stay on `main` (DECISIONS.md, entry 47).
+
+**Required checks are matched by job name.** GitHub knows a check only by the name shown in the run, which comes from the job's `name:` (and, for matrix jobs, the matrix value, as in `Tests (Python 3.11)`). If a job is renamed, or the Python versions in the matrix change, the old name never reports again; GitHub keeps waiting for it, and **every merge is blocked** until the ruleset is edited to use the new name. So any change to a job name or the matrix must come with a ruleset update.

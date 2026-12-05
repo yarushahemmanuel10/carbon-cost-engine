@@ -314,3 +314,32 @@ Design choices for this repository, each with the options considered and the rea
 
 - **Updated by hand:** the gitleaks version and SHA-256 in `ci.yml` (entry 24), because Dependabot does not track downloaded binaries; the Python versions in the CI matrix and `requires-python` (entries 17 and 41); the runner image `ubuntu-24.04` (entry 9); and the base image digest, once pinned (entry 32), is the only Docker item Dependabot will maintain.
 - **Repository settings, managed by the owner:** this file controls version updates only. Dependabot **alerts** (notices about known-vulnerable dependencies) and Dependabot **security updates** (automatic pull requests that fix them) are separate settings. The owner plans to turn both on in this repository's settings after the merge. Security updates are not delayed by the cooldown (entry 39) and have their own limit (entry 42).
+
+### 45. Manual runs with `workflow_dispatch`
+
+- **Decision:** add `workflow_dispatch:` to the triggers, which adds a "Run workflow" button to the workflow's page in the Actions tab.
+- **Reason:** to re-run every check on demand without pushing a commit: for example, to audit again straight after a new vulnerability is announced, to check the weekly schedule's jobs after a pause (entry 22), or to test the workflow after changing a repository setting.
+- **Security:** the trigger takes no inputs, so there is no user-supplied text that could reach a shell command (the template-injection risk zizmor looks for). Only people with write access to the repository can start a manual run, and it runs with the same read-only token as every other run (entry 2). Manual runs are never cancelled by newer ones (entry 29 cancels pull request runs only).
+- **Checked:** actionlint found no issues, and zizmor 1.33.1 (offline) reported no findings with the default, `pedantic` and `auditor` personas.
+
+### 46. README: what CI checks, how to run the checks, how to run the image
+
+- **Decision:** the README gets a CI status badge, a "Continuous integration" section listing every job and what it does not check, a "Run the checks locally" block, and a "Run with Docker" block.
+- **Badge:** it shows the latest result for the `main` branch, so it shows no status until the workflow exists on `main`.
+- **Local checks:** `pip install -r requirements.txt -r requirements-audit.txt`, then `ruff check .`, `pytest`, `pip-audit -r requirements.txt --strict` and `zizmor --offline .`: the same tools at the same pinned versions as CI. The block was run exactly as written in a fresh Python 3.14 environment before committing: ruff passed, 194 tests passed, pip-audit found no known vulnerabilities, and zizmor found nothing.
+- **Docker:** states that the image contains no ICE data and no database, and that each user must build their own database from their own licensed copy (the licence forbids redistribution). Two ways to run it are given: with the user's own database (`--volume "$PWD/db:/data"`), or with an empty schema-only database in a Docker volume, the same as the CI smoke test.
+- **`--user "$(id -u):$(id -g)"` for the user's own database:** the image's default user (10001, entry 34) usually cannot write to a folder on the host that belongs to someone else, and the app needs to write (importing projects, running assessments; SQLite also writes a journal file next to the database). Running as the host user keeps the container non-root while letting it write to the user's own folder.
+- **Not tested before committing:** the Docker commands could not be run where this was prepared, because the base image cannot be pulled there (entry 32). The empty-database variant matches what the CI `docker` job runs successfully; the bind-mount variant with `--user` has not been run.
+
+### 47. Merge the pull request with a merge commit
+
+- **Decision:** merge `ci-pipeline` into `main` with "Create a merge commit", not "Squash and merge" or "Rebase and merge".
+- **Reason:** entries in this file cite specific commits (for example `3cf949e` in entry 9 and `3f9b17e` in entry 10). Squashing or rebasing creates new commits with different IDs, so those references would no longer point at anything on `main`. A merge commit keeps the original commits, and the step-by-step history, on `main`.
+
+### 48. Protect `main` with a ruleset (repository setting, applied by the owner)
+
+- **Decision:** a branch ruleset on `main` that requires a pull request (with **no** required approvals, because there is one maintainer and GitHub does not let authors approve their own pull requests), requires all eight CI checks to pass, and blocks force pushes.
+- **Required checks, by name:** `Lint (ruff)`, `Tests (Python 3.11)`, `Tests (Python 3.14)`, `Audit dependencies (Python 3.11)`, `Audit dependencies (Python 3.14)`, `Secret scan (gitleaks)`, `Audit workflows (zizmor)`, `Docker build and smoke test`.
+- **Reason:** without it the pipeline only reports problems; it cannot stop a failing change reaching `main`. Requiring a pull request makes every change go through CI first. Blocking force pushes stops history on `main` being rewritten, which would also break the commit references in entry 47.
+- **Not chosen:** "Require linear history", because it would forbid the merge commit in entry 47.
+- **Maintenance rule:** required checks are matched by the job's displayed name. Renaming a job, or changing a matrix value (which changes names such as `Tests (Python 3.11)`), means the old required check never reports, and merges are blocked until the ruleset is updated to the new name. Any change to a job `name` or the matrix must include updating the ruleset.
