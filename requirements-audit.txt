@@ -1,0 +1,3 @@
+# Audit tools, installed only in the CI audit jobs (see DECISIONS.md, entries 19 and 28)
+pip-audit==2.10.1
+zizmor==1.33.1

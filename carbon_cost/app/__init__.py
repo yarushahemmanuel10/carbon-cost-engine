@@ -264,8 +264,8 @@ def create_app(db_path: str | Path = db.DEFAULT_DB_PATH) -> Flask:
                     swap["to"] = c.execute("SELECT canonical_name FROM materials WHERE id = ?", (mat_id,)).fetchone()[0]
                 except E.EngineError as exc:
                     flash(f"What-if not possible: {exc}", "error")
-        options = {l["item_component_id"]: swap_candidates(c, l["item_component_id"])
-                   for l in r["lines"] if l["item_component_id"] is not None}
+        options = {line["item_component_id"]: swap_candidates(c, line["item_component_id"])
+                   for line in r["lines"] if line["item_component_id"] is not None}
         others = c.execute("SELECT a.id, v.label, a.as_of_date FROM assessments a JOIN project_versions v "
                            "ON v.id = a.project_version_id WHERE a.finalised_at IS NOT NULL AND a.id <> ? "
                            "ORDER BY a.id DESC", (aid,)).fetchall()

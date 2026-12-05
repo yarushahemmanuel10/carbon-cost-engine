@@ -1,0 +1,26 @@
+# Default deny: send nothing to the Docker build except the files listed below.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!requirements.txt
+!carbon_cost/
+
+# Never send these, even from inside an allowed folder. Later lines win,
+# so these re-exclude anything the allow lines above would let through.
+# Licensed or generated data (see .gitignore and DECISIONS.md):
+data/raw/
+data/staging/
+db/
+exports/
+**/*.xlsx
+**/*.xls
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+# Secrets and local environment files:
+**/.env*
+# Python build and cache files:
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
