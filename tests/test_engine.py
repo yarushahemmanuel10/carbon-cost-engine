@@ -37,14 +37,14 @@ def test_slab_with_rebar_by_hand(seeded):
     assert r["total_carbon_kgco2e"] == pytest.approx(11000)
     assert r["total_cost_gbp"] == pytest.approx(10000)            # 100 m2 x 100 GBP
     assert r["carbon_kgco2e_per_m2"] == pytest.approx(11.0)       # GIA 1000
-    rebar = [l for l in r["lines"] if l["material_id"] == 2][0]
+    rebar = [line for line in r["lines"] if line["material_id"] == 2][0]
     assert rebar["volume_m3"] == pytest.approx(25) and rebar["mass_kg"] == pytest.approx(2500)
 
 
 def test_area_factor_is_applied_to_area_without_a_mass(seeded):
     build(seeded, rebar=False, glass=True)
     r = E.results(seeded, E.run_assessment(seeded, 1, AS_OF))
-    glass = [l for l in r["lines"] if l["material_id"] == 3][0]
+    glass = [line for line in r["lines"] if line["material_id"] == 3][0]
     assert glass["factor_quantity"] == pytest.approx(10) and glass["mass_kg"] is None
     assert glass["carbon_kgco2e"] == pytest.approx(300)           # 10 m2 x 30
 

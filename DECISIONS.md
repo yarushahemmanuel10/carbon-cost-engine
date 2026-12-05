@@ -53,3 +53,53 @@ Design choices for this repository, each with the options considered and the rea
 
 - **Decision:** move `flask>=3.0` from the `# Tests` group to `# Runtime`.
 - **Reason:** the web app needs Flask to run, and `pyproject.toml` already lists it as a runtime dependency. Only the comment grouping changed; the installed packages are the same.
+
+### 9. Pin the runner to `ubuntu-24.04` instead of `ubuntu-latest`
+
+- **Decision:** every job uses `runs-on: ubuntu-24.04`.
+- **What happened:** the first CI run (run #1, commit `3cf949e`, 5 December 2026) passed on Python 3.14 but failed on 3.9 before any test ran: *"The version '3.9' with architecture 'x64' was not found for Ubuntu 26.04."* `ubuntu-latest` had moved to Ubuntu 26.04. `actions/setup-python` installs pre-built Pythons listed in GitHub's `actions/python-versions` manifest, and on 5 December 2026 that manifest had 3.9 builds (latest 3.9.25) for Ubuntu 22.04 and 24.04 only, not 26.04. 3.10, 3.11 and 3.14 had 26.04 builds.
+- **Options considered:** (a) pin every job to `ubuntu-24.04`; (b) use `ubuntu-24.04` for 3.9 only and keep `ubuntu-latest` for 3.14; (c) drop 3.9 and raise `requires-python`.
+- **Reason:** (a) keeps the 3.9 check (entry 10) with a one-line change, and it removes a second moving label: like an action tag, `ubuntu-latest` can change under the workflow without any commit in this repository. (b) tests the newest OS too, but makes the matrix harder to read. (c) changes the project's stated support, not just CI.
+- **Cost:** GitHub will retire the 24.04 runner image at some point; this line will need updating then. Dependabot does not update `runs-on`.
+
+### 10. Keep the Python 3.9 floor for now, to be revisited
+
+- **Decision:** keep `requires-python = ">=3.9"` and the 3.9 job.
+- **Reason:** the code passes on 3.9 locally (194 tests; the CI run with entry 9 in place is still to be checked), and a previous commit deliberately added 3.9 support. Changing it is a project decision, not a CI fix.
+- **To revisit:** 3.9 reached end-of-life in October 2025 and 3.10 in October 2026, so neither receives security fixes. The likely next step is `requires-python = ">=3.11"` with a 3.11 + 3.14 matrix, which would also allow `ubuntu-latest` again if that is still wanted.
+
+### 11. Pin ruff to one exact version: `ruff==0.17.6`
+
+- **Decision:** `ruff==0.17.6` is listed in `requirements.txt`, and CI installs ruff only from that file. Version 0.17.6 was the newest on PyPI on 3 December 2026.
+- **Options considered:** (a) a separate `pip install ruff` step in the workflow (always newest); (b) a minimum version (`ruff>=0.17`); (c) an exact pin in `requirements.txt`.
+- **Reason:** linters add and change rules between releases, so an unpinned ruff can fail a build with no change to the code. With (c), a local `pip install -r requirements.txt` and CI run the same ruff. This is the one exact pin in the file; the other dependencies stay as minimum versions (entry 7), and Dependabot (Step 6) can propose ruff upgrades as reviewable pull requests.
+
+### 12. Ruff rules: `E4`, `E7`, `E9`, `F`, listed explicitly
+
+- **Decision:** `[tool.ruff.lint] select = ["E4", "E7", "E9", "F"]` in `pyproject.toml`, with `target-version = "py39"` to match `requires-python`.
+- **What was measured (ruff 0.17.6, 3 December 2026):** with no configuration, ruff 0.17.6's default rule set (about 40 rule families) reported 40 issues across 13 rules. With `E` and `F`: 841 issues, of which 832 were E501 (line too long at 88 characters) and 9 were E741 (variable named `l`). `F` (pyflakes) alone: 0 issues.
+- **Options considered:** (a) ruff's defaults; (b) all of `E` and `F`; (c) `E4`, `E7`, `E9`, `F`: syntax errors, import and statement problems, and pyflakes checks such as undefined names and unused imports.
+- **Reason:** (c) catches real bugs without hundreds of style-only failures. Listing the rules, rather than relying on defaults, means a ruff upgrade cannot silently change what the build enforces.
+
+### 13. Line length (E501) not enforced, for now
+
+- **Decision:** leave E501 out of the selected rules.
+- **What was measured:** 832 lines over 88 characters, 145 over 120, 33 over 130, 3 over 140; the longest is 155 characters, in `carbon_cost/charts.py`.
+- **To revisit:** a later step could enable E501 with `line-length = 120` and fix the 145 long lines, or adopt the formatter (entry 15).
+
+### 14. Fix E741 by renaming, not ignoring
+
+- **Decision:** rename the 9 variables named `l` to names that say what they hold, rather than adding `ignore = ["E741"]`.
+- **Renames:** `carbon_cost/app/__init__.py` (1), `carbon_cost/engine.py` (4) and `tests/test_engine.py` (2): `l` → `line` (each loops over assessment carbon lines); `carbon_cost/sensitivity.py` (2, in one expression): `l` → `carbon_line` and `cost_line`, because one loop is over carbon lines and the other over cost lines.
+- **Reason:** `l` is easily misread as `1` or `I`. Every `l` was a loop variable inside a single comprehension or generator expression, so each rename is local to one line and cannot change behaviour. All 194 tests passed afterwards on Python 3.9.25, 3.13.18 and 3.14.6.
+
+### 15. Formatter not enforced, for now
+
+- **Decision:** CI runs `ruff check` only, not `ruff format`.
+- **Reason:** running the formatter would rewrite much of the code base in one commit, which would bury real changes in the history and is a bigger change than adding CI. It can be adopted later in a single, separate commit.
+
+### 16. Lint in its own job, on one Python version
+
+- **Decision:** a separate `lint` job runs `ruff check .` on Python 3.14; the `test` job runs pytest on 3.9 and 3.14.
+- **Options considered:** (a) a ruff step inside the test job (runs twice, once per Python version); (b) a separate job.
+- **Reason:** ruff's result does not depend on the Python version running it (its target is set by `target-version`), so running it twice adds nothing. A separate job also shows a lint failure and a test failure as different red crosses, and both jobs run in parallel.

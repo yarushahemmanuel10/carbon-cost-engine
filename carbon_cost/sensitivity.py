@@ -50,7 +50,7 @@ def _swaps(conn, version_id, mapping, elements=None):
 
 def _total(conn, version_id, as_of, overrides=None):
     carbon, cost, _ = E.calculate(conn, version_id, as_of, overrides)
-    return sum(l["carbon_kgco2e"] for l in carbon), sum(l["cost_gbp"] for l in cost)
+    return sum(carbon_line["carbon_kgco2e"] for carbon_line in carbon), sum(cost_line["cost_gbp"] for cost_line in cost)
 
 
 def run(db_path, as_of: str) -> list[dict]:

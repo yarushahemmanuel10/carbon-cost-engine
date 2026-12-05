@@ -294,10 +294,10 @@ def swap_material(conn, item_component_id: int, new_material_id: int, as_of: str
     vid = comp["project_version_id"]
     before, _, _ = calculate(conn, vid, as_of)
     after, _, warnings = calculate(conn, vid, as_of, {item_component_id: new_material_id})
-    old_line = next(l for l in before if l["item_component_id"] == item_component_id)
-    new_line = next(l for l in after if l["item_component_id"] == item_component_id)
-    total_before = sum(l["carbon_kgco2e"] for l in before)
-    total_after = sum(l["carbon_kgco2e"] for l in after)
+    old_line = next(line for line in before if line["item_component_id"] == item_component_id)
+    new_line = next(line for line in after if line["item_component_id"] == item_component_id)
+    total_before = sum(line["carbon_kgco2e"] for line in before)
+    total_after = sum(line["carbon_kgco2e"] for line in after)
     return {
         "component_before_kgco2e": old_line["carbon_kgco2e"], "component_after_kgco2e": new_line["carbon_kgco2e"],
         "total_before_kgco2e": total_before, "total_after_kgco2e": total_after,
