@@ -1,0 +1,2 @@
+# Audit tool, installed only in the CI audit job (see DECISIONS.md, entry 19)
+pip-audit==2.10.1

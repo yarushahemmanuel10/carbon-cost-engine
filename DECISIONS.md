@@ -30,6 +30,9 @@ Design choices for this repository, each with the options considered and the rea
 
 ### 5. Python matrix: 3.9 and 3.14
 
+> **Superseded by entry 17** (5 December 2026): the matrix is now 3.11 and 3.14. The reasoning about testing the oldest and newest supported versions still applies.
+
+
 - **Decision:** test on Python 3.9 and 3.14, with `fail-fast: false` so one failing version does not cancel the other.
 - **Options considered:** (a) one version only; (b) every version from 3.9 to 3.14; (c) the oldest supported and the newest.
 - **Reason:** `pyproject.toml` declares `requires-python = ">=3.9"`, so 3.9 proves that claim and 3.14 proves the code works on the current release. The versions in between are very likely to pass if both ends do, so (c) gives most of the confidence at a third of the cost of (b).
@@ -61,11 +64,15 @@ Design choices for this repository, each with the options considered and the rea
 - **Options considered:** (a) pin every job to `ubuntu-24.04`; (b) use `ubuntu-24.04` for 3.9 only and keep `ubuntu-latest` for 3.14; (c) drop 3.9 and raise `requires-python`.
 - **Reason:** (a) keeps the 3.9 check (entry 10) with a one-line change, and it removes a second moving label: like an action tag, `ubuntu-latest` can change under the workflow without any commit in this repository. (b) tests the newest OS too, but makes the matrix harder to read. (c) changes the project's stated support, not just CI.
 - **Cost:** GitHub will retire the 24.04 runner image at some point; this line will need updating then. Dependabot does not update `runs-on`.
+- **Update (5 December 2026, entry 17):** 3.9 has been dropped, so the original trigger for this pin no longer applies; 3.11 and 3.14 both have Ubuntu 26.04 builds. The pin is kept anyway, for the second reason above: the runner's operating system should change only when this repository changes it.
 
 ### 10. Keep the Python 3.9 floor for now, to be revisited
 
+> **Superseded by entry 17** (5 December 2026). Kept here as the record of the earlier decision.
+
+
 - **Decision:** keep `requires-python = ">=3.9"` and the 3.9 job.
-- **Reason:** the code passes on 3.9 locally (194 tests; the CI run with entry 9 in place is still to be checked), and a previous commit deliberately added 3.9 support. Changing it is a project decision, not a CI fix.
+- **Reason:** the code passes on 3.9 (194 tests locally, and CI run #2 on commit `3f9b17e` passed on 3.9 on `ubuntu-24.04`), and a previous commit deliberately added 3.9 support. Changing it is a project decision, not a CI fix.
 - **To revisit:** 3.9 reached end-of-life in October 2025 and 3.10 in October 2026, so neither receives security fixes. The likely next step is `requires-python = ">=3.11"` with a 3.11 + 3.14 matrix, which would also allow `ubuntu-latest` again if that is still wanted.
 
 ### 11. Pin ruff to one exact version: `ruff==0.17.6`
@@ -76,7 +83,7 @@ Design choices for this repository, each with the options considered and the rea
 
 ### 12. Ruff rules: `E4`, `E7`, `E9`, `F`, listed explicitly
 
-- **Decision:** `[tool.ruff.lint] select = ["E4", "E7", "E9", "F"]` in `pyproject.toml`, with `target-version = "py39"` to match `requires-python`.
+- **Decision:** `[tool.ruff.lint] select = ["E4", "E7", "E9", "F"]` in `pyproject.toml`, with `target-version = "py39"` to match `requires-python`. **Update (entry 17):** now `target-version = "py311"`, to match `requires-python = ">=3.11"`.
 - **What was measured (ruff 0.17.6, 3 December 2026):** with no configuration, ruff 0.17.6's default rule set (about 40 rule families) reported 40 issues across 13 rules. With `E` and `F`: 841 issues, of which 832 were E501 (line too long at 88 characters) and 9 were E741 (variable named `l`). `F` (pyflakes) alone: 0 issues.
 - **Options considered:** (a) ruff's defaults; (b) all of `E` and `F`; (c) `E4`, `E7`, `E9`, `F`: syntax errors, import and statement problems, and pyflakes checks such as undefined names and unused imports.
 - **Reason:** (c) catches real bugs without hundreds of style-only failures. Listing the rules, rather than relying on defaults, means a ruff upgrade cannot silently change what the build enforces.
@@ -103,3 +110,50 @@ Design choices for this repository, each with the options considered and the rea
 - **Decision:** a separate `lint` job runs `ruff check .` on Python 3.14; the `test` job runs pytest on 3.9 and 3.14.
 - **Options considered:** (a) a ruff step inside the test job (runs twice, once per Python version); (b) a separate job.
 - **Reason:** ruff's result does not depend on the Python version running it (its target is set by `target-version`), so running it twice adds nothing. A separate job also shows a lint failure and a test failure as different red crosses, and both jobs run in parallel.
+
+### 17. Raise the Python floor to 3.11 (supersedes entries 5 and 10)
+
+- **Decision:** `requires-python = ">=3.11"`, ruff `target-version = "py311"`, and a CI matrix of 3.11 and 3.14 (still on `ubuntu-24.04`, entry 9). README updated to match.
+- **What the Step 3 audit found (5 December 2026, pip-audit 2.9.0, PyPI vulnerability data):** 13 known vulnerabilities, **all on Python 3.9, none fixable there**, and none on 3.14:
+  - In the project's own dependencies: 1. pytest resolves to 8.4.2 on 3.9 (the last version that supports 3.9) and has PYSEC-2026-1845 (also GHSA-6w46-j5rx-g56g, CVE-2025-71176): on UNIX, its `/tmp/pytest-of-{user}` directories let another local user cause a denial of service or possibly gain privileges. Fixed in 9.0.3, which requires Python 3.10 or newer.
+  - In pip-audit 2.9.0's own dependencies, had it been pinned in `requirements.txt`: 12 more (filelock 3.19.1 ×4, msgpack 1.1.2 ×2, requests 2.32.5 ×1, urllib3 2.6.3 ×5). Every fixed version requires Python 3.10 or newer (filelock 4.2.1 requires 3.11).
+- **Options considered:** (a) keep 3.9 and ignore PYSEC-2026-1845 in the 3.9 audit only, under the policy in entry 20; (b) raise the floor to 3.10; (c) raise it to 3.11.
+- **Reason:** the audit showed that supporting 3.9 now means running with known, unfixable vulnerabilities, because the fixes are only published for newer Pythons. Ignoring them would have been defensible for pytest (a test tool only), but it would make the exception the rule. 3.10 was rejected because it also reached end-of-life in October 2026. 3.11 is the oldest version still receiving security fixes.
+- **Effect:** installing the package on 3.9 or 3.10 now fails with "requires a different Python". This reverses the earlier "Support Python 3.9" commit. The code itself was not changed.
+- **Checked locally after the change:** `pip-audit -r requirements.txt` (pip-audit 2.10.1, also with `--strict`) reported "No known vulnerabilities found" on Python 3.11.18 and 3.14.6. The exact versions audited were the same on both: Flask 3.1.3, Werkzeug 3.1.9, Jinja2 3.1.6, openpyxl 3.1.5, pytest 9.2.0, ruff 0.17.6, plus their dependencies. ruff passed, and all 194 tests passed on both versions.
+
+### 18. Audit on both Python versions in the matrix
+
+- **Decision:** the `audit` job runs `pip-audit -r requirements.txt` on 3.11 and on 3.14.
+- **Options considered:** (a) audit once, on the newest Python; (b) audit on every Python in the test matrix.
+- **Reason:** `pip-audit -r` asks pip which versions it would install, and pip only picks versions that support the Python running it. With `>=` requirements (entry 7), an older Python can resolve older releases. Entry 17 is the proof: on 3.9, pytest resolved to the vulnerable 8.4.2, while 3.14 resolved to 9.2.0, and an audit on 3.14 alone found nothing. Auditing every version we test is the only way to check what each one would really install.
+
+### 19. pip-audit pinned in a separate `requirements-audit.txt`
+
+- **Decision:** `pip-audit==2.10.1` (the newest release on 5 December 2026) is pinned in `requirements-audit.txt`. Only the `audit` job installs it, and it audits `requirements.txt`.
+- **Options considered:** (a) add pip-audit to `requirements.txt`; (b) a separate file; (c) install it unpinned in the workflow.
+- **Reason:** with (a), the audit would also check pip-audit's own dependencies, which are not part of the project; on 3.9 that added 12 findings (entry 17). (b) keeps the audit about the project while still pinning one version, the same approach as ruff (entry 11). (c) would let the tool change between runs.
+- **Cost:** pip-audit's own dependencies are not audited. They exist only on single-use CI runners, never in the app.
+- **Vulnerability data:** pip-audit's default source, the PyPI JSON API, which publishes advisories from the Python Packaging Advisory Database (PYSEC IDs) with their GHSA and CVE aliases. The data is fetched fresh on every run, so a pinned pip-audit still sees new advisories.
+- **`--strict`:** the job also fails if a dependency cannot be audited at all (for example, a package that is not on PyPI), rather than silently skipping it.
+
+### 20. Policy for findings that cannot be fixed
+
+- **Decision:** the audit fails on every known vulnerability by default (pip-audit exits with an error). A finding may be ignored only when no fixed version can be used, and then:
+  1. ignore **that one finding**, by ID, with `--ignore-vuln <ID>`, in the job where it occurs; never switch the audit off or ignore a whole package;
+  2. record it here, in a new entry: the ID and its aliases, the package and version, why it cannot be fixed, why the risk is acceptable for this project, and a **review date** (no more than three months ahead);
+  3. on or before the review date, remove the ignore if a fix can now be used, or renew it with a new date and reason.
+- **Current ignores:** none. The entry 17 findings were resolved by raising the floor, so nothing is ignored.
+- **Reason:** a blanket ignore hides future vulnerabilities as well as the current one. Ignoring by ID keeps every other finding failing the build, and a review date stops an exception becoming permanent by default.
+
+### 21. The audit covers development tools as well as runtime dependencies
+
+- **Note:** `requirements.txt` lists runtime dependencies (openpyxl, Flask) and development tools (pytest, ruff) together, so the audit checks both. A vulnerability in pytest or ruff fails the build even though they never run inside the app.
+- **Reason for accepting this:** development tools run on developers' machines and on CI runners, so their vulnerabilities still matter. If it ever causes noise, the fix is to split the file into runtime and development requirements, not to stop auditing the tools.
+
+### 22. Weekly scheduled run
+
+- **Decision:** a `schedule:` trigger runs the whole workflow every Monday at 06:17 UTC (`cron: "17 6 * * 1"`).
+- **Options considered:** (a) push and pull request only; (b) add a weekly schedule; (c) daily.
+- **Reason:** new vulnerabilities are published about code that has not changed. Without a schedule, a quiet repository would never be re-audited. Weekly matches the planned Dependabot interval (Step 6). The minute is not 0 because many workflows are scheduled on the hour and GitHub can delay those. The schedule also re-runs lint and tests, which catches a new dependency release breaking the code.
+- **Limits:** GitHub only runs scheduled workflows from the default branch, so this starts once the branch is merged into `main`. GitHub also disables scheduled workflows in a public repository after 60 days without repository activity; re-enabling is one click in the Actions tab.

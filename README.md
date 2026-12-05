@@ -64,13 +64,16 @@ envelope; full write-up in [`docs/writeup.md`](docs/writeup.md)):
 
 ## Run it
 
-Needs Python 3.9 or newer with SQLite 3.37 or newer (the code checks and
-says so if it is older). Tested on Python 3.9 and 3.10.
+Needs Python 3.11 or newer with SQLite 3.37 or newer (the code checks and
+says so if it is older). Tested on Python 3.11 and 3.14; see
+[Decisions](DECISIONS.md) for why 3.9 and 3.10 are no longer supported.
+On macOS, the `python3` that comes with the system may be 3.9; install a
+newer Python (for example from python.org or with Homebrew) first.
 
 ```
 python3 -m venv .venv
 source .venv/bin/activate                # Windows: .venv\Scripts\activate
-python -m pip install --upgrade pip      # the pip that comes with macOS Python 3.9 is too old
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 python -m pytest                          # 194 tests; they need no ICE data
 ```

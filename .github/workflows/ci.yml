@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1" # every Monday at 06:17 UTC
 
 permissions:
   contents: read
@@ -36,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.14"]
+        python-version: ["3.11", "3.14"]
 
     steps:
       - name: Check out the code
@@ -56,3 +58,30 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+  audit:
+    name: Audit dependencies (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-audit.txt
+
+      - name: Install pip-audit
+        run: pip install -r requirements-audit.txt
+
+      - name: Audit requirements.txt
+        run: pip-audit -r requirements.txt --strict
