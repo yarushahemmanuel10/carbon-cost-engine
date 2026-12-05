@@ -30,6 +30,13 @@ permissions:
 ```
 Every run gets a temporary `GITHUB_TOKEN` that can act on this repository. This line limits it to reading the code and nothing else: no pushing, no editing issues or releases. This is the **principle of least privilege**: if anything in the run were compromised, the token could not be used to change the repository. Set at the top level, it applies to every job.
 
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+**Concurrency** controls what happens when a new run starts while an older one for the same thing is still going. `group` names "the same thing": here the workflow's name plus the branch or pull request (`github.ref`), so runs for different branches never affect each other. `cancel-in-progress` decides whether the new run cancels the old one. The expression is `true` only for pull request runs: if you push twice to a pull request, the first run is out of date, so it is stopped to save time. For pushes and the weekly schedule it is `false`, so a run that has started (perhaps halfway through a dependency audit or secret scan) is always allowed to finish. GitHub keeps at most one waiting run per group, so a newer waiting run replaces an older waiting one. This was added because zizmor (below) flagged its absence as a low-severity finding.
+
 ### The `lint` job
 
 ```yaml
@@ -144,6 +151,74 @@ If a finding cannot be fixed, the written policy in `DECISIONS.md` (entry 20) al
 - It reports that a vulnerable version is installed, not whether this project actually uses the vulnerable part. Each finding still needs a person to judge it.
 - Its result is true for the day it ran, because `requirements.txt` uses minimum versions and the database keeps growing. That is why it also runs weekly.
 
+### The `secrets` job
+
+```yaml
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # From the official gitleaks_8.30.1_checksums.txt release file; see DECISIONS.md, entry 24
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+```
+A job that looks for secrets (passwords, API keys, private keys, tokens) committed to the repository. `env:` sets two variables that every step in this job can read: which gitleaks version to use, and the SHA-256 checksum that version's download must have. A **checksum** is a fingerprint of a file's exact bytes: change one byte and the checksum is completely different. The expected value was copied once from the checksums file that gitleaks publishes with each release, not calculated from a download, because a value calculated from a download only proves the file matches itself.
+
+```yaml
+      - name: Check out the code (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+```
+By default checkout downloads only the latest commit (`fetch-depth: 1`), to save time. `fetch-depth: 0` means "all of it": every commit of every branch and tag. That matters here because a secret deleted in a later commit is still in the history, and anyone can read the history of a public repository.
+
+```yaml
+      - name: Download gitleaks and verify its checksum
+        run: |
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks version
+```
+`run: |` lets one step run several shell lines. `curl` downloads the release: `-s` silent, `-S` still show errors, `-f` fail on an HTTP error instead of saving an error page, `-L` follow redirects, `-o` the file name to save to. The next line hands `sha256sum` the expected checksum and file name; `--check` recalculates the checksum of the downloaded file and compares, and `--strict` treats a badly formatted line as a failure. If they differ, the command fails and the job stops before gitleaks ever runs. This is the same idea as pinning an action to a commit SHA, applied to a downloaded program. `tar -xzf` unpacks just the `gitleaks` program, and `./gitleaks version` prints its version into the log as a record.
+
+We use this command-line tool rather than the `gitleaks/gitleaks-action` Action because the Action needs a token that can comment on pull requests and sends the repository's name to a licence service; the command-line tool needs neither (DECISIONS.md, entry 24).
+
+```yaml
+      - name: Scan the full git history
+        run: ./gitleaks git --log-opts="--all" --redact --no-banner --verbose .
+```
+`gitleaks git` reads commits rather than just the current files, so it finds secrets that were added and later deleted. `--log-opts="--all"` passes `--all` to git's log, meaning every branch and tag, not only the branch being tested; in a public repository every branch is public. `--redact` masks the secret in the output, because Actions logs on a public repository are public too: without it, the scan that found a secret would publish it again. `--verbose` prints details of each finding (file, line, commit, rule) so it can be found and fixed. If gitleaks finds anything, it exits with an error and the job fails.
+
+**What gitleaks catches and misses.** It uses rules: patterns for known secret formats (AWS keys, GitHub tokens, private key headers and many more) and checks for random-looking, high-**entropy** strings near words like `password` or `token`. So it can flag things that are not secrets (a random test value, a hash), called **false positives**, and it can miss secrets in unusual formats, called **false negatives**. A false positive is handled by ignoring that one finding in a `.gitleaksignore` file, with a written reason (DECISIONS.md, entry 26). A real finding means revoking the secret first: once pushed to a public repository it must be treated as stolen, whatever happens to the history afterwards (entry 27).
+
+**Two layers.** GitHub's own **push protection** checks a push *before* GitHub accepts it and blocks it if it contains a recognised type of secret; **secret scanning** alerts on secrets already in the repository. Those are repository settings. gitleaks in CI is the second layer: different rules, the whole history, and a visible failed build.
+
+### The `workflow-audit` job
+
+```yaml
+  workflow-audit:
+    name: Audit workflows (zizmor)
+    runs-on: ubuntu-24.04
+```
+The other jobs check the project's code and dependencies. This one checks the CI configuration itself, because a badly written workflow can be attacked too: for example by a pull request title containing shell commands that a workflow pastes into a script, or by an over-powerful token. **zizmor** is a static analysis tool for GitHub Actions: it reads the YAML and reports known dangerous patterns. Checkout and Python set-up are the same as in the other jobs, and the pip cache is keyed on `requirements-audit.txt`.
+
+```yaml
+      - name: Install zizmor
+        run: pip install -r requirements-audit.txt
+```
+Installs zizmor at the exact version pinned in `requirements-audit.txt` (it also installs pip-audit, which this job does not use).
+
+```yaml
+      - name: Audit GitHub Actions configuration
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: zizmor .
+```
+`zizmor .` finds the workflow files under `.github/` and audits them. If it finds anything, it exits with an error and the job fails. `GH_TOKEN` gives zizmor the job's read-only token, which switches on its **online** audits that ask GitHub's API about the actions we use. The most relevant is `impostor-commit`: GitHub lets you fetch a commit from a fork using the original repository's name, so a SHA that looks like it belongs to `actions/checkout` could really be an attacker's commit in a fork. This audit checks that each pinned SHA really is in the action's own repository, which covers part of what SHA pinning alone cannot prove. The token is set only on this step, and it can only read (`permissions: contents: read`). If the online audits ever fail because of the API rather than a real problem, the fallback is `zizmor --offline .` (DECISIONS.md, entry 28).
+
 ## `pyproject.toml`: ruff settings
 
 ```toml
@@ -173,10 +248,11 @@ ruff==0.17.6
 ## `requirements-audit.txt`
 
 ```text
-# Audit tool, installed only in the CI audit job (see DECISIONS.md, entry 19)
+# Audit tools, installed only in the CI audit jobs (see DECISIONS.md, entries 19 and 28)
 pip-audit==2.10.1
+zizmor==1.33.1
 ```
-A separate requirements file holding only the audit tool, pinned to one exact version so every run uses the same pip-audit. Only the `audit` job installs it. Keeping it separate means `pip-audit -r requirements.txt` checks the project's dependencies and not pip-audit's own. The vulnerability data itself is downloaded fresh on every run, so a pinned tool still sees newly published vulnerabilities.
+A separate requirements file holding only the audit tools, each pinned to one exact version so every run uses the same tools. Only the `audit` and `workflow-audit` jobs install it. Keeping it separate means `pip-audit -r requirements.txt` checks the project's dependencies and not pip-audit's own. The vulnerability data itself is downloaded fresh on every run, so a pinned tool still sees newly published vulnerabilities.
 
 ## `pyproject.toml`: Python version floor
 

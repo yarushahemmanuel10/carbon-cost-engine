@@ -136,6 +136,7 @@ Design choices for this repository, each with the options considered and the rea
 - **Cost:** pip-audit's own dependencies are not audited. They exist only on single-use CI runners, never in the app.
 - **Vulnerability data:** pip-audit's default source, the PyPI JSON API, which publishes advisories from the Python Packaging Advisory Database (PYSEC IDs) with their GHSA and CVE aliases. The data is fetched fresh on every run, so a pinned pip-audit still sees new advisories.
 - **`--strict`:** the job also fails if a dependency cannot be audited at all (for example, a package that is not on PyPI), rather than silently skipping it.
+- **Update (Step 4, entry 28):** `requirements-audit.txt` now also pins `zizmor==1.33.1`, so all audit tools are pinned in one file. The audit job still audits only `requirements.txt`.
 
 ### 20. Policy for findings that cannot be fixed
 
@@ -157,3 +158,54 @@ Design choices for this repository, each with the options considered and the rea
 - **Options considered:** (a) push and pull request only; (b) add a weekly schedule; (c) daily.
 - **Reason:** new vulnerabilities are published about code that has not changed. Without a schedule, a quiet repository would never be re-audited. Weekly matches the planned Dependabot interval (Step 6). The minute is not 0 because many workflows are scheduled on the hour and GitHub can delay those. The schedule also re-runs lint and tests, which catches a new dependency release breaking the code.
 - **Limits:** GitHub only runs scheduled workflows from the default branch, so this starts once the branch is merged into `main`. GitHub also disables scheduled workflows in a public repository after 60 days without repository activity; re-enabling is one click in the Actions tab.
+
+### 23. Two layers of secret protection
+
+- **Decision:** use both GitHub's own secret protection and a gitleaks scan in CI.
+- **Layer 1, before a push lands (GitHub settings, managed by the repository owner):** push protection blocks a push that contains a recognised type of secret before it reaches GitHub, and secret scanning alerts on secrets already in the repository. On 5 December 2026 the owner confirmed that account-level push protection was on and was turning on repository-level secret scanning and push protection. These are settings, not files, so they are not visible in this repository.
+- **Layer 2, after a push (gitleaks in CI, entries 24 to 27):** scans the full history of every branch on every push, pull request and weekly run, using gitleaks' own rules, and fails the build on a finding.
+- **Reason:** neither layer is complete on its own. Push protection only knows GitHub's supported secret types and can be bypassed by the person pushing; gitleaks uses a different, broader rule set, checks history that existed before push protection was turned on, and makes a finding visible as a failed build. Neither can make a secret safe once it has been pushed (entry 27).
+- **Local result before adding the job:** gitleaks 8.30.1 found no leaks in all 11 commits (`--log-opts="--all"`) or in the current files (`gitleaks dir`), on 5 December 2026.
+
+### 24. gitleaks command-line tool, pinned by version and SHA-256 checksum
+
+- **Decision:** the `secrets` job downloads the gitleaks 8.30.1 release for Linux x64 and checks it with `sha256sum --check --strict` against a checksum written in the workflow, before running it. A mismatch stops the job.
+- **Where the checksum came from:** the value `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb` was copied once from the official `gitleaks_8.30.1_checksums.txt` file published with the v8.30.1 release on GitHub. It was **not** computed from a downloaded copy of the tool: a checksum computed from a download only proves the file matches itself. The downloaded file was then checked against it (it matched), and a deliberately wrong value was confirmed to fail the check.
+- **Options considered:** (a) `gitleaks/gitleaks-action`; (b) the command-line tool, pinned as above.
+- **Licence check:** the README of `gitleaks/gitleaks-action` v3.0.0 says a `GITLEAKS_LICENSE` key is only required for organisation accounts, not personal accounts, so no key would have been needed.
+- **Reason for (b) anyway:** the Action needs a `GITHUB_TOKEN` with permission to comment on pull requests, which conflicts with the read-only token (entry 2), and it sends the repository name and owner to a licence service. The command-line tool needs no extra permissions or secrets. The checksum pins the binary the same way a commit SHA pins an action, with the same limit: it proves we run the file the publisher listed, not that the publisher's file is safe.
+- **Updating:** a new gitleaks version needs both `GITLEAKS_VERSION` and `GITLEAKS_SHA256` changed, with the new checksum copied from that release's checksums file. Dependabot cannot do this.
+
+### 25. Scan the full history of every branch
+
+- **Decision:** check out with `fetch-depth: 0` and run `gitleaks git --log-opts="--all"`, the same scope as the local scan.
+- **Options considered:** (a) only the commits being pushed; (b) the history of the branch being tested; (c) every commit on every branch and tag that checkout fetches.
+- **Reason:** a secret stays readable in history after the file is changed, and in a public repository every branch is public, not just the one being pushed. (c) costs little here: the 11 commits took about a quarter of a second locally. It was tested on a fresh clone of the GitHub repository, with `origin/main` and `origin/ci-pipeline`, and found no leaks.
+- **`--redact`:** findings are printed with the secret value masked, because Actions logs on a public repository are public. Without it, the scan that found a secret would publish it a second time.
+
+### 26. False-positive allowlist: `.gitleaksignore`, one finding at a time
+
+- **Decision:** if gitleaks reports something that is not a secret, it will be ignored only by adding that finding's fingerprint to a `.gitleaksignore` file at the repository root. The file does not exist yet; it is created only when needed.
+- **Options considered:** (a) `.gitleaksignore`, which matches one exact finding by its fingerprint (commit, file, rule and line); (b) an allowlist in `.gitleaks.toml`, which can exclude whole paths, rules or regular expressions.
+- **Reason:** (a) is the gitleaks version of pip-audit's `--ignore-vuln <ID>` (entry 20): it cannot hide a different, real secret added later. (b) can, because a path or pattern allowlist also matches future content.
+- **Rule:** every fingerprint added needs a new entry here giving what was flagged, why it is not a secret, and a review date, following entry 20.
+
+### 27. If a real secret is ever found
+
+- **Decision:** revoke or rotate it first, at the service that issued it; then remove it from the code; only then consider whether to rewrite history.
+- **Reason:** in a public repository, anything pushed may already have been copied (by forks, clones, caches, or bots that watch GitHub for keys). Deleting it from the history does not make it safe; revoking it does. Rewriting history is a separate decision for the owner, because it changes every later commit ID.
+
+### 28. Audit the workflow itself with zizmor
+
+- **Decision:** a `workflow-audit` job installs `zizmor==1.33.1` (the newest release on 5 December 2026, pinned in `requirements-audit.txt`) and runs `zizmor .`, which finds and audits the repository's GitHub Actions files. zizmor exits with an error on any finding, so the build fails.
+- **What it checks:** security problems in GitHub Actions configuration: for example over-broad token permissions, persisted credentials, actions not pinned to a SHA, template injection (untrusted input placed in a shell command), dangerous triggers, and cache poisoning.
+- **Local result (5 December 2026, offline mode):** zizmor 1.33.1 reported no findings with its default settings and one suppressed finding, `concurrency-limits` (low severity, high confidence; visible with the `pedantic` and `auditor` personas). After entry 29 was added, it reported no findings even with the `pedantic` persona.
+- **Online mode, with the job's read-only `GITHUB_TOKEN`:** passed as `GH_TOKEN` to that one step only. Online mode adds audits that query GitHub, including `impostor-commit`, which checks that each pinned SHA really belongs to the action's own repository and is not a commit pushed to a fork (a fork's commits can be fetched through the parent repository's name). That covers part of what entry 3 says SHA pinning alone cannot prove. The token cannot change anything, because the workflow's permissions are read-only (entry 2).
+- **Not yet tested:** online mode could not be run locally, because the GitHub API cannot be reached from the environment where this was prepared. Its first real run is in CI.
+- **Fallback rule:** if the online run fails because of the GitHub API (for example rate limits or authentication errors) rather than a real finding, switch the step to `zizmor --offline .` and record here what failed and why. A real finding is fixed, or handled like entry 20, not avoided by going offline.
+
+### 29. Cancel superseded runs on pull requests only
+
+- **Decision:** a workflow-level `concurrency` group per workflow and branch (`${{ github.workflow }}-${{ github.ref }}`), with `cancel-in-progress` true only for `pull_request` events.
+- **Reason:** this fixes zizmor's `concurrency-limits` finding. When a pull request is updated twice quickly, the older run is cancelled, because its result is already out of date. For direct pushes and the weekly schedule, a run that has started is never cancelled, so a dependency audit or secret scan is never cut short part-way. One GitHub rule still applies to them: a group holds at most one running and one waiting run, so if a third run arrives while one is waiting, the waiting one is replaced by the newer one. The newer run checks newer code, so no check is lost.
+- **Note:** the group includes `github.ref`, and a pull request's ref (`refs/pull/<n>/merge`) differs from its branch's (`refs/heads/<branch>`), so a push run and the pull request run for the same commit do not cancel each other.
