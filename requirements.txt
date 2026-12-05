@@ -1,6 +1,7 @@
 # Runtime
 openpyxl>=3.1
 flask>=3.0
+gunicorn==27.0.1
 # Tests and linting
 pytest>=8
 ruff==0.17.6

@@ -219,6 +219,82 @@ Installs zizmor at the exact version pinned in `requirements-audit.txt` (it also
 ```
 `zizmor .` finds the workflow files under `.github/` and audits them. If it finds anything, it exits with an error and the job fails. `GH_TOKEN` gives zizmor the job's read-only token, which switches on its **online** audits that ask GitHub's API about the actions we use. The most relevant is `impostor-commit`: GitHub lets you fetch a commit from a fork using the original repository's name, so a SHA that looks like it belongs to `actions/checkout` could really be an attacker's commit in a fork. This audit checks that each pinned SHA really is in the action's own repository, which covers part of what SHA pinning alone cannot prove. The token is set only on this step, and it can only read (`permissions: contents: read`). If the online audits ever fail because of the API rather than a real problem, the fallback is `zizmor --offline .` (DECISIONS.md, entry 28).
 
+### The `docker` job
+
+```yaml
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-24.04
+```
+Builds the container image from the `Dockerfile` (explained below) and checks it actually works. GitHub's Ubuntu runners have Docker installed. Checkout is the same as in the other jobs; no Python set-up is needed, because Python is inside the image.
+
+```yaml
+      - name: Build the image (not pushed anywhere)
+        run: docker build --tag carbon-cost-engine:ci .
+```
+`docker build` follows the `Dockerfile` in `.` (the repository root) and saves the result on the runner under the name `carbon-cost-engine` with the tag `ci`. Nothing is uploaded to a registry: there is no login and the token is read-only.
+
+```yaml
+      - name: Check the image contains no licensed data or databases
+        run: |
+          container_id=$(docker create carbon-cost-engine:ci)
+          docker export "$container_id" | tar -t > image-files.txt
+          docker rm "$container_id" > /dev/null
+          echo "Files in image: $(wc -l < image-files.txt)"
+          if grep -E -i '\.(xlsx|xls|db)$|(^|/)data/raw/' image-files.txt; then
+            echo "::error::Forbidden files found in the image (listed above)"
+            exit 1
+          fi
+          echo "No .xlsx, .xls, .db or data/raw files found in the image."
+```
+A guard against the licensed ICE data, or any database, ending up in the image. `docker create` makes a container from the image without starting it. `docker export` streams that container's whole file system as a tar archive, and `tar -t` lists the paths instead of unpacking them, so `image-files.txt` holds every file in the image. `docker rm` deletes the unused container. `grep -E -i` searches the list with an extended regular expression, ignoring upper and lower case: `\.(xlsx|xls|db)$` matches any path ending in `.xlsx`, `.xls` or `.db`, and `(^|/)data/raw/` matches a `data/raw/` folder at any depth. If grep finds anything it prints the paths, the `::error::` line shows as a red annotation on the run, and `exit 1` fails the job. `.dockerignore` should already keep these files out; this step proves it on the built result. It was tested both ways before committing: with `.dockerignore` removed it listed six planted files and failed, and on the clean image it passed.
+
+```yaml
+      - name: Create an empty database (schema only, no ICE data)
+        run: |
+          docker volume create carbon-data
+          docker run --rm --volume carbon-data:/data carbon-cost-engine:ci \
+            python -m carbon_cost.db /data/carbon_cost.db
+```
+The app needs a database or every page returns 500, but the licensed data must not be used here. A **volume** is storage managed by Docker that outlives any one container. The second command starts a short-lived container (`--rm` deletes it afterwards) with the volume mounted at `/data`, and runs the project's own database tool instead of the web server, creating the tables and the NRM1 element list with no carbon factors. The `\` at the end of a line continues the command on the next line.
+
+```yaml
+      - name: Start the app
+        run: |
+          docker run --detach --name app --publish 127.0.0.1:8000:8000 \
+            --volume carbon-data:/data carbon-cost-engine:ci
+```
+Starts the real container in the background (`--detach`), named `app` so later steps can refer to it, with the same volume, so it finds the empty database. `--publish 127.0.0.1:8000:8000` connects port 8000 on the runner to port 8000 in the container, but only on the runner's loopback address, so nothing outside the runner can reach it.
+
+```yaml
+      - name: Smoke test
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -sf -o /dev/null http://127.0.0.1:8000/; then
+              break
+            fi
+            echo "Waiting for the app (attempt ${attempt} of 30)..."
+            sleep 1
+          done
+          curl -sSf -o page.html -w "HTTP %{http_code}\n" http://127.0.0.1:8000/
+          grep -F "<title>Carbon-Cost Engine</title>" page.html
+          uid=$(docker exec app id -u)
+          echo "App runs as user ID ${uid}"
+          test "${uid}" != "0"
+```
+A **smoke test** is a quick check that the thing starts and responds at all; the detailed testing is done by pytest. The loop tries the home page once a second for up to 30 seconds, because the server takes a moment to start; `curl -f` fails on an HTTP error, so the loop stops at the first success. Then one final request saves the page and prints the status code (`-w`); if it fails, the step fails. `grep -F` looks for the exact title text (`-F` means plain text, not a pattern), proving it is really this app answering. Finally `docker exec app id -u` asks the running container which user ID it runs as, and `test ... != "0"` fails the job if that is 0, which is root.
+
+```yaml
+      - name: Show the app's log
+        if: always()
+        run: docker logs app || true
+
+      - name: Remove the container
+        if: always()
+        run: docker rm --force app || true
+```
+`if: always()` runs a step even when an earlier step failed; normally later steps are skipped after a failure. So the server's log is always printed, which is where the reason for a failure would be, and the container is always removed. `|| true` stops these clean-up steps from failing themselves if the container never started.
+
 ## `pyproject.toml`: ruff settings
 
 ```toml
@@ -239,11 +315,12 @@ The rules to check. `E4`, `E7` and `E9` come from pycodestyle: import problems, 
 # Runtime
 openpyxl>=3.1
 flask>=3.0
+gunicorn==27.0.1
 # Tests and linting
 pytest>=8
 ruff==0.17.6
 ```
-`>=` means "this version or newer", so pip installs the newest available on the day. `==` means exactly this version. ruff is pinned exactly because linters change their rules between releases; the others are minimum versions (`DECISIONS.md`, entries 7 and 11). `flask` moved under `# Runtime` in Step 1 because the web app needs it to run.
+`>=` means "this version or newer", so pip installs the newest available on the day. `==` means exactly this version. ruff is pinned exactly because linters change their rules between releases; the others are minimum versions (`DECISIONS.md`, entries 7 and 11). `gunicorn`, the web server used in the container, is pinned exactly too, so the image always runs the version that was tested and audited (entry 30). `flask` moved under `# Runtime` in Step 1 because the web app needs it to run.
 
 ## `requirements-audit.txt`
 
@@ -264,3 +341,80 @@ The oldest Python the package can be installed on. pip refuses to install it on 
 ## Code change: the `l` renames
 
 ruff's rule E741 flags variables named `l`, `I` or `O`, because in many fonts they look like `1` and `0`. Nine loop variables named `l` were renamed to say what they hold: `line` where the loop goes over assessment carbon lines, and `carbon_line` / `cost_line` in `sensitivity.py`, where one expression loops over carbon lines and then cost lines. Each was the variable of a single comprehension or generator expression, such as `sum(line["carbon_kgco2e"] for line in before)`. In Python 3 that variable exists only inside the expression, so renaming it cannot affect any other code. All 194 tests passed afterwards.
+
+## `Dockerfile`
+
+A **container image** is a packaged file system plus instructions for starting a program in it, so the app runs the same way on any machine with Docker. The `Dockerfile` is the recipe: each instruction adds a layer on top of the one before.
+
+```dockerfile
+FROM python:3.14-slim
+```
+Start from the official Python 3.14 image, "slim" variant: Debian Linux with Python installed and little else. Fewer packages means fewer things that can have vulnerabilities. Python 3.14 is the newest release, with security support to 2030, and is tested in CI. `python:3.14-slim` is a tag, which is a moving label like `@v7` and `ubuntu-latest`: the image behind it is rebuilt from time to time. Pinning it by digest (`@sha256:...`) is a recorded follow-up (DECISIONS.md, entry 32).
+
+```dockerfile
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore
+```
+Environment variables for everything that follows, and for the running container. `PYTHONDONTWRITEBYTECODE` stops Python writing `.pyc` cache files. `PYTHONUNBUFFERED` sends output straight to the log instead of holding it in a buffer, so `docker logs` shows messages immediately. `PIP_NO_CACHE_DIR` stops pip keeping downloaded packages, which would only make the image bigger. The last two silence pip's update reminder and its warning about running as root, which is expected while building.
+
+```dockerfile
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE requirements.txt ./
+COPY carbon_cost ./carbon_cost
+RUN pip install --constraint requirements.txt . gunicorn \
+    && rm -rf /build
+```
+`WORKDIR` creates `/build` and makes it the current folder. `COPY` brings in only the files needed to install the package (`README.md` and `LICENSE` are needed because `pyproject.toml` refers to them). `RUN` executes a command while building. `pip install .` installs this project with its runtime dependencies from `pyproject.toml` (openpyxl and Flask), plus gunicorn. `--constraint requirements.txt` uses `requirements.txt` as a **constraints file**: it fixes the version of anything being installed (so gunicorn is exactly 27.0.1) but does not install anything by itself, so pytest and ruff never enter the image. `&& rm -rf /build` deletes the source copy in the same step, because the package is now installed in Python's own folders and the copy is not needed.
+
+```dockerfile
+RUN useradd --system --user-group --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
+    && mkdir /data \
+    && chown app:app /data
+```
+Creates an ordinary user called `app` to run the program, so it does not run as root: `--system` marks it as a service account, `--user-group` gives it its own group, `--uid 10001` fixes its user ID, `--no-create-home` gives it no home folder, and `--shell /usr/sbin/nologin` means nobody can log in as it. Then it makes the `/data` folder, where the database will go, and gives it to that user so the app can write to it.
+
+```dockerfile
+USER 10001:10001
+WORKDIR /data
+EXPOSE 8000
+```
+`USER` switches every later step, and the running container, to that user and group by number. A number lets a platform confirm the container is not root (root is 0) without needing to look up a name. `WORKDIR /data` sets the folder the app starts in. `EXPOSE 8000` documents that the app listens on port 8000; it does not open anything by itself (`docker run --publish` does that).
+
+```dockerfile
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--no-control-socket", "carbon_cost.app:create_app('/data/carbon_cost.db')"]
+```
+The command the container runs when it starts, written as a list so no shell is involved. **gunicorn** is a production web server for Python apps; Flask's built-in server is only meant for development. `--bind 0.0.0.0:8000` listens on all the container's network interfaces, which is needed for a published port to reach it (`127.0.0.1` inside a container is only reachable from inside that container). `--workers 1 --threads 4` runs one process handling up to four requests at once: one process because the app makes a new random `SECRET_KEY` each time it starts, so several processes would each have a different key and reject each other's session cookies, and because SQLite works best with a single writer (DECISIONS.md, entry 31). `--no-control-socket` turns off gunicorn's admin socket, which would otherwise be created in a home folder this user does not have. The last argument tells gunicorn to call `create_app()` in `carbon_cost.app` with the database path, using the app's existing code unchanged.
+
+## `.dockerignore`
+
+When you run `docker build`, Docker first sends the folder (the **build context**) to the builder. `.dockerignore` says what to leave out, using the same pattern style as `.gitignore`.
+
+```text
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!requirements.txt
+!carbon_cost/
+```
+**Default deny:** `*` excludes everything, then each `!` line allows one thing back in. A new file, such as a data export someone saves in the repository folder, is left out unless someone deliberately allows it.
+
+```text
+data/raw/
+data/staging/
+db/
+exports/
+**/*.xlsx
+**/*.xls
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/.env*
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
+```
+Later lines win, so these exclude again anything matching them, even inside an allowed folder; `**/` means "in any folder". They cover the licensed ICE data and anything built from it, databases, spreadsheets, `.env` files (which often hold secrets), and Python build leftovers. These mostly repeat what default deny already does, on purpose: if someone later allows a whole folder, these still apply. This matters most on a developer's own computer, where the licensed ICE file exists in `data/raw/`; in CI it does not. The `docker` job's file check then proves the result.

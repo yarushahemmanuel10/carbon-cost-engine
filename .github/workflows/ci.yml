@@ -139,3 +139,61 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: zizmor .
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image (not pushed anywhere)
+        run: docker build --tag carbon-cost-engine:ci .
+
+      - name: Check the image contains no licensed data or databases
+        run: |
+          container_id=$(docker create carbon-cost-engine:ci)
+          docker export "$container_id" | tar -t > image-files.txt
+          docker rm "$container_id" > /dev/null
+          echo "Files in image: $(wc -l < image-files.txt)"
+          if grep -E -i '\.(xlsx|xls|db)$|(^|/)data/raw/' image-files.txt; then
+            echo "::error::Forbidden files found in the image (listed above)"
+            exit 1
+          fi
+          echo "No .xlsx, .xls, .db or data/raw files found in the image."
+
+      - name: Create an empty database (schema only, no ICE data)
+        run: |
+          docker volume create carbon-data
+          docker run --rm --volume carbon-data:/data carbon-cost-engine:ci \
+            python -m carbon_cost.db /data/carbon_cost.db
+
+      - name: Start the app
+        run: |
+          docker run --detach --name app --publish 127.0.0.1:8000:8000 \
+            --volume carbon-data:/data carbon-cost-engine:ci
+
+      - name: Smoke test
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -sf -o /dev/null http://127.0.0.1:8000/; then
+              break
+            fi
+            echo "Waiting for the app (attempt ${attempt} of 30)..."
+            sleep 1
+          done
+          curl -sSf -o page.html -w "HTTP %{http_code}\n" http://127.0.0.1:8000/
+          grep -F "<title>Carbon-Cost Engine</title>" page.html
+          uid=$(docker exec app id -u)
+          echo "App runs as user ID ${uid}"
+          test "${uid}" != "0"
+
+      - name: Show the app's log
+        if: always()
+        run: docker logs app || true
+
+      - name: Remove the container
+        if: always()
+        run: docker rm --force app || true

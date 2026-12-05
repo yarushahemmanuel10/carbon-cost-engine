@@ -209,3 +209,60 @@ Design choices for this repository, each with the options considered and the rea
 - **Decision:** a workflow-level `concurrency` group per workflow and branch (`${{ github.workflow }}-${{ github.ref }}`), with `cancel-in-progress` true only for `pull_request` events.
 - **Reason:** this fixes zizmor's `concurrency-limits` finding. When a pull request is updated twice quickly, the older run is cancelled, because its result is already out of date. For direct pushes and the weekly schedule, a run that has started is never cancelled, so a dependency audit or secret scan is never cut short part-way. One GitHub rule still applies to them: a group holds at most one running and one waiting run, so if a third run arrives while one is waiting, the waiting one is replaced by the newer one. The newer run checks newer code, so no check is lost.
 - **Note:** the group includes `github.ref`, and a pull request's ref (`refs/pull/<n>/merge`) differs from its branch's (`refs/heads/<branch>`), so a push run and the pull request run for the same commit do not cancel each other.
+
+### 30. Serve the app with gunicorn in the container
+
+- **Decision:** the image runs the app with gunicorn, a production WSGI server, using the existing `create_app()` factory: `gunicorn ... "carbon_cost.app:create_app('/data/carbon_cost.db')"`. `gunicorn==27.0.1` (the newest release on 5 December 2026; it requires Python 3.10 or newer and has no required dependencies) is pinned exactly in `requirements.txt` under `# Runtime`.
+- **Options considered:** (a) add a `--host` option to `carbon_cost/app/__main__.py`, which hard-codes `127.0.0.1`, and keep Flask's development server; (b) gunicorn; (c) `flask run --host 0.0.0.0`.
+- **Reason:** Flask's documentation says its built-in server is for development, not production. (b) needs no change to application code, because gunicorn calls the existing factory with the database path. Pinning it in `requirements.txt` means pip-audit checks it on every run, and Dependabot (Step 6) can propose upgrades. Local use is unchanged: `python -m carbon_cost.app` still runs the development server on `127.0.0.1`.
+- **Checked:** pip-audit reported no known vulnerabilities on Python 3.11 and 3.14 with gunicorn added, and all 194 tests passed on both.
+
+### 31. One gunicorn worker process with four threads
+
+- **Decision:** `--workers 1 --threads 4`.
+- **Reason 1, `SECRET_KEY`:** `create_app()` sets `SECRET_KEY=secrets.token_hex(16)`, a new random key each time it runs. Each gunicorn worker is a separate process that calls `create_app()` itself, so with several workers each one would have a different key. Flask signs its session cookie (used for the flash messages after an upload or a what-if) with that key, so a cookie signed by one worker would be rejected by another, and messages would disappear at random. One process means one key. (A restart still creates a new key, which only loses any pending messages.)
+- **Reason 2, SQLite:** the database is a single SQLite file. SQLite allows many readers but only one writer at a time, and writers in different processes wait on a file lock. One process with threads keeps all writes in one place; each request still opens its own connection, so the threads do not share one.
+- **Reason for threads:** four threads let the one process answer several requests at once (for example, a slow export alongside page loads).
+- **To revisit:** more than one worker would need a fixed `SECRET_KEY` supplied at run time (an environment variable, never baked into the image) and a database that handles concurrent writers.
+
+### 32. Base image: `python:3.14-slim`, pinned by tag for now
+
+- **Decision:** `FROM python:3.14-slim`, the official Python image on Debian, without compilers or documentation.
+- **Why 3.14:** it is the newest Python release, so it has the longest remaining security support (the CPython project supports each release for five years, to October 2030 for 3.14). It is also one of the two versions the CI tests and audits on every run (entries 17 and 18), and the version the lint and zizmor jobs use.
+- **Why slim:** fewer packages means fewer components that can have vulnerabilities, and a smaller download. The app needs no compiler: every dependency installs as a pre-built wheel.
+- **Known gap, a moving label:** `python:3.14-slim` is a tag, and the image behind it is rebuilt regularly (for new Python patch releases and Debian security updates). Like an action tag or `ubuntu-latest` (entries 3 and 9), the build can change with no commit here. The fix is to pin by digest (`python:3.14-slim@sha256:...`), but the digest could not be looked up where this was prepared: pulling from Docker Hub was refused. The digest can be read with `docker buildx imagetools inspect python:3.14-slim`; once it is pinned, Dependabot's Docker support (Step 6) can keep it current with reviewable pull requests.
+- **Trade-off of pinning:** a pinned digest stops receiving Debian and Python security fixes until it is updated, so a digest pin needs Dependabot (or another update routine) to be safe.
+
+### 33. What goes into the image, and the check that enforces it
+
+- **Decision:** the image contains the installed app and its runtime dependencies only: no tests, no development tools, no database, no ICE data, no secrets.
+- **How:**
+  - `requirements.txt` is used as a pip **constraints** file: `pip install --constraint requirements.txt . gunicorn`. A constraints file only fixes versions of packages that something else asks for, so gunicorn gets its pinned version while pytest and ruff, which nothing asks for, are never installed. `requirements.txt` remains the single place where versions are set.
+  - The source code is copied to `/build`, installed, and deleted in the same step.
+  - `.dockerignore` is **default deny**: it excludes everything (`*`), then allows only `pyproject.toml`, `README.md`, `LICENSE`, `requirements.txt` and `carbon_cost/`, then excludes again `data/raw/`, `data/staging/`, `db/`, `exports/`, `*.xlsx`, `*.xls`, `*.db`, `*.sqlite`, `*.sqlite3`, `.env*` and Python caches, anywhere. A default-deny list means a new file is left out unless someone deliberately allows it. This matters most on a developer's own machine, where the licensed ICE file does exist in `data/raw/`.
+  - **CI check:** after building, the `docker` job lists every file in the image (`docker create` then `docker export | tar -t`) and fails if any path ends in `.xlsx`, `.xls` or `.db` (case-insensitive) or contains `data/raw/`.
+- **Tested before committing:** `.dockerignore` was checked by building a test image `FROM scratch` (no download needed) from a copy of the repository containing planted files (`data/raw/ICE_DB.xlsx`, `db/carbon_cost.db`, `exports/out.xlsx`, `carbon_cost/stray.db`, `carbon_cost/stray.xls`, `carbon_cost/.env`, `.env.local`, `secret.env`). None reached the image. With `.dockerignore` removed, the same content check listed all six data files and exited with an error; on the clean image it passed.
+- **Possible false positive:** the check also scans the base image's own files. If Debian or Python ever ship a file ending in `.db`, the check will fail and list it; the response is to look at the file and narrow the check by path, with the reason recorded here, not to delete the check.
+
+### 34. Run as a non-root user, with the database supplied at run time
+
+- **Decision:** the image creates a system user `app` (user and group ID 10001, no home folder, no login shell) and switches to it with `USER 10001:10001`. The database lives in `/data`, owned by that user, and is supplied when the container runs (for example, as a volume containing a database built with the README's ingestion steps).
+- **Reason:** if the app were compromised, a non-root process cannot install software, change system files, or easily escape the container. The numeric `USER` lets a platform confirm the user is not root without looking up a name; hadolint 2.15.1 flagged the named form (`USER app`) as DL3066 ("Non-numeric user-id may not be resolvable by host system"), and the numeric form cleared it. (hadolint was run once locally as a reading aid; its download could not be checked against a published checksum, so it is not part of CI.)
+- **`--no-control-socket`:** gunicorn 27 opens a control socket for administration in the user's home folder by default. The `app` user has no home folder, and the container does not need an admin interface, so it is switched off. Without this, a local rehearsal showed gunicorn creating `~/.gunicorn/gunicorn.ctl`.
+- **Rehearsed before committing:** because the base image could not be pulled locally, the image's steps were rehearsed outside Docker: the same `pip install --constraint` command installed only the runtime packages (no pytest or ruff); the source folder was deleted; an empty database was created with `python -m carbon_cost.db`; and gunicorn, run as an unprivileged user with no home folder and the same arguments, answered `GET /` with HTTP 200 and the page title `Carbon-Cost Engine`.
+
+### 35. Smoke test design
+
+- **Decision:** the `docker` job creates an empty database (schema and NRM1 elements only, no ICE data) in a Docker volume with `python -m carbon_cost.db /data/carbon_cost.db`, starts the container with the port published on `127.0.0.1` only, waits up to 30 seconds for `GET /` to succeed, then requires HTTP 200, the exact title `<title>Carbon-Cost Engine</title>`, and a non-zero user ID inside the container. The container's log is printed and the container removed whether the test passed or failed.
+- **Reason:** without a database every page returns 500 (checked locally: 500 with no database, 200 with an empty one), and the ICE data must never be used in CI (licence). An empty database proves the image starts, gunicorn serves the app, templates load, and the app can open SQLite, without any licensed data. Inside the container gunicorn listens on `0.0.0.0` (all of the container's network interfaces, which is required for the published port to reach it); publishing on `127.0.0.1` keeps it off the runner's external network.
+
+### 36. Image vulnerability scanning: deferred
+
+- **Decision:** do not add an image scanner in Step 5. Planned tool, when added: **Grype** (Anchore), run as a command-line tool downloaded and verified by version and SHA-256 from its release checksums file, the same pattern as gitleaks (entry 24), so no extra action or token is needed.
+- **Reason for deferring:** pip-audit already covers the Python packages. An image scanner adds the operating-system packages of the Debian base image, which nearly always include known vulnerabilities with no fixed version available yet. Choosing a failure threshold (for example, fail only on high or critical findings that have a fix) needs the real numbers from this image, and the image could not be built where this was prepared. Adding a scanner with a guessed threshold would either fail on every run or be set so loose it means nothing.
+- **When:** after the first green `docker` job, scan the built image once, report every finding, then decide the threshold and any ignores under entry 20.
+
+### 37. The image is built and tested, never published
+
+- **Decision:** CI builds and runs the image on the runner only. There is no registry login and no push, and the workflow's token stays read-only (entry 2).
+- **Reason:** publishing images is outside the scope of this pipeline (no deployment). A publish step would need write permissions and registry credentials, which would be a separate decision.
